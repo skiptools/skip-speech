@@ -3,7 +3,207 @@
 
 #if !SKIP_BRIDGE
 #if canImport(Speech)
-@_exported import Speech
+import Speech
+import AVFoundation
+
+// MARK: - Authorization Status
+
+public enum SFSpeechRecognizerAuthorizationStatus: Int, Sendable {
+    case notDetermined = 0
+    case denied = 1
+    case restricted = 2
+    case authorized = 3
+
+    init(from native: Speech.SFSpeechRecognizerAuthorizationStatus) {
+        switch native {
+        case .notDetermined: self = .notDetermined
+        case .denied: self = .denied
+        case .restricted: self = .restricted
+        case .authorized: self = .authorized
+        @unknown default: self = .notDetermined
+        }
+    }
+}
+
+// MARK: - Speech Recognizer Delegate Protocol
+
+public protocol SFSpeechRecognizerDelegate: AnyObject {
+    func speechRecognizer(_ speechRecognizer: SFSpeechRecognizer, availabilityDidChange available: Bool)
+}
+
+// MARK: - Speech Recognition Result
+
+public class SFSpeechRecognitionResult {
+    public let bestTranscription: SFTranscription
+    public let isFinal: Bool
+
+    init(from native: Speech.SFSpeechRecognitionResult) {
+        self.bestTranscription = SFTranscription(from: native.bestTranscription)
+        self.isFinal = native.isFinal
+    }
+}
+
+// MARK: - Transcription
+
+public class SFTranscription {
+    public let formattedString: String
+
+    init(from native: Speech.SFTranscription) {
+        self.formattedString = native.formattedString
+    }
+}
+
+// MARK: - Recognition Request
+
+public class SFSpeechAudioBufferRecognitionRequest {
+    public var shouldReportPartialResults: Bool = true
+
+    public init() {}
+
+    // Note: append is not needed as AVAudioEngine handles this internally
+    public func append(_ buffer: Any) {}
+}
+
+// MARK: - Recognition Task
+
+public class SFSpeechRecognitionTask {
+    private var nativeTask: Speech.SFSpeechRecognitionTask?
+    private var audioEngine: AVAudioEngine?
+    private var nativeRequest: Speech.SFSpeechAudioBufferRecognitionRequest?
+
+    init(task: Speech.SFSpeechRecognitionTask?, audioEngine: AVAudioEngine?, request: Speech.SFSpeechAudioBufferRecognitionRequest?) {
+        self.nativeTask = task
+        self.audioEngine = audioEngine
+        self.nativeRequest = request
+    }
+
+    public func cancel() {
+        stopAudioEngine()
+        nativeTask?.cancel()
+    }
+
+    public func finish() {
+        stopAudioEngine()
+        nativeTask?.finish()
+    }
+
+    private func stopAudioEngine() {
+        audioEngine?.stop()
+        audioEngine?.inputNode.removeTap(onBus: 0)
+        nativeRequest?.endAudio()
+        audioEngine = nil
+    }
+}
+
+// MARK: - Speech Recognizer
+
+public class SFSpeechRecognizer {
+    private let nativeRecognizer: Speech.SFSpeechRecognizer?
+    private var audioEngine: AVAudioEngine?
+    private var currentTask: SFSpeechRecognitionTask?
+
+    public weak var delegate: SFSpeechRecognizerDelegate?
+
+    public init(locale: Locale = Locale(identifier: "en-US")) {
+        self.nativeRecognizer = Speech.SFSpeechRecognizer(locale: locale)
+    }
+
+    public var isAvailable: Bool {
+        return nativeRecognizer?.isAvailable ?? false
+    }
+
+    public var locale: Locale {
+        return nativeRecognizer?.locale ?? Locale(identifier: "en-US")
+    }
+
+    // MARK: - Authorization
+
+    public static func authorizationStatus() -> SFSpeechRecognizerAuthorizationStatus {
+        return SFSpeechRecognizerAuthorizationStatus(from: Speech.SFSpeechRecognizer.authorizationStatus())
+    }
+
+    public static func requestAuthorization(_ handler: @escaping (SFSpeechRecognizerAuthorizationStatus) -> Void) {
+        Speech.SFSpeechRecognizer.requestAuthorization { nativeStatus in
+            handler(SFSpeechRecognizerAuthorizationStatus(from: nativeStatus))
+        }
+    }
+
+    // MARK: - Recognition Task
+
+    public func recognitionTask(
+        with request: SFSpeechAudioBufferRecognitionRequest,
+        resultHandler: @escaping (SFSpeechRecognitionResult?, Error?) -> Void
+    ) -> SFSpeechRecognitionTask {
+        guard let nativeRecognizer = nativeRecognizer else {
+            let task = SFSpeechRecognitionTask(task: nil, audioEngine: nil, request: nil)
+            resultHandler(nil, NSError(domain: "SFSpeechRecognizer", code: -1, userInfo: [NSLocalizedDescriptionKey: "Speech recognizer not available"]))
+            return task
+        }
+
+        // Create native request
+        let nativeRequest = Speech.SFSpeechAudioBufferRecognitionRequest()
+        nativeRequest.shouldReportPartialResults = request.shouldReportPartialResults
+
+        // Set up audio engine
+        let audioEngine = AVAudioEngine()
+        let inputNode = audioEngine.inputNode
+        let recordingFormat = inputNode.outputFormat(forBus: 0)
+
+        // Install tap to capture audio and feed to recognizer
+        inputNode.installTap(onBus: 0, bufferSize: 1024, format: recordingFormat) { buffer, _ in
+            nativeRequest.append(buffer)
+        }
+
+        // Configure audio session (iOS only - macOS doesn't need this)
+        #if os(iOS)
+        let audioSession = AVAudioSession.sharedInstance()
+        do {
+            try audioSession.setCategory(.record, mode: .measurement, options: .duckOthers)
+            try audioSession.setActive(true, options: .notifyOthersOnDeactivation)
+        } catch {
+            let task = SFSpeechRecognitionTask(task: nil, audioEngine: nil, request: nil)
+            resultHandler(nil, error)
+            return task
+        }
+        #endif
+
+        // Start audio engine
+        audioEngine.prepare()
+        do {
+            try audioEngine.start()
+        } catch {
+            let task = SFSpeechRecognitionTask(task: nil, audioEngine: nil, request: nil)
+            resultHandler(nil, error)
+            return task
+        }
+
+        // Start recognition task
+        let nativeTask = nativeRecognizer.recognitionTask(with: nativeRequest) { result, error in
+            if let error = error {
+                resultHandler(nil, error)
+                return
+            }
+            if let result = result {
+                resultHandler(SFSpeechRecognitionResult(from: result), nil)
+            }
+        }
+
+        let task = SFSpeechRecognitionTask(task: nativeTask, audioEngine: audioEngine, request: nativeRequest)
+        self.audioEngine = audioEngine
+        self.currentTask = task
+        return task
+    }
+
+    public func stopListening() {
+        currentTask?.finish()
+    }
+
+    public func destroy() {
+        currentTask?.cancel()
+        currentTask = nil
+    }
+}
+
 #elseif SKIP
 import Foundation
 import SkipUI
